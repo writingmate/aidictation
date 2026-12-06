@@ -2052,7 +2052,7 @@ private struct UsageSummaryView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Words This Month", systemImage: "text.word.spacing")
+                Label("Words", systemImage: "text.word.spacing")
                     .font(.body.weight(.medium))
                 Spacer()
 	                Text(planLabel)

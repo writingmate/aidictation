@@ -217,7 +217,7 @@
                                 Visibility="{Binding IsAuthenticated, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                         <TextBlock Text="Sign in to AIDictation" Style="{StaticResource RowTitle}" FontWeight="SemiBold"/>
                         <TextBlock Style="{StaticResource RowDesc}" Margin="0,4,0,14"
-                                   Text="Unlocks cloud transcription, syncs your subscription, tracks monthly usage. Opens in your browser."/>
+                                   Text="Unlocks cloud transcription, syncs your subscription, tracks your word usage. Opens in your browser."/>
                         <Button Style="{StaticResource AccentButton}" Content="Sign In with Browser"
                                 Command="{Binding SignInCommand}" HorizontalAlignment="Left"/>
                         <TextBlock Text="{Binding AuthErrorMessage}" Foreground="{StaticResource ErrorBrush}"

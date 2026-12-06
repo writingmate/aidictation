@@ -3,7 +3,7 @@
 ## Overview
 We need a Supabase backend to handle:
 - User authentication (email/password)
-- Subscription management (free tier: 2000 words lifetime, pro: unlimited)
+- Subscription management (free trial: 5,000 words, one time, pro: unlimited)
 - API proxy for transcription requests (routes to Groq/OpenAI)
 - Usage tracking and enforcement
 - Stripe payment integration
@@ -124,7 +124,7 @@ serve(async (req) => {
     }
 
     // Check subscription limits
-    const FREE_WORD_LIMIT = 2000
+    const FREE_WORD_LIMIT = 5000
     if (userData.subscription_tier === 'free' && userData.total_words_used >= FREE_WORD_LIMIT) {
       return new Response(
         JSON.stringify({
@@ -492,7 +492,7 @@ Response (Limit Reached - 403):
 - [ ] New user signup creates database record
 - [ ] Transcription API accepts authenticated requests
 - [ ] Word count increments correctly
-- [ ] Free users blocked at 2000 words
+- [ ] Free users blocked at 5,000 words
 - [ ] Pro users have unlimited access
 - [ ] Stripe payment upgrades user to pro
 - [ ] Webhook updates subscription status
@@ -513,7 +513,7 @@ These will be added to the Mac app's `Secrets.plist`.
 
 ## Notes
 
-- **Free tier**: 2000 words LIFETIME (not monthly) - once used, must upgrade
+- **Free trial**: 5,000 words, one time (not monthly) - once used, must upgrade
 - **Pro tier**: Unlimited words forever
 - **API costs**: All transcription requests from Pro users use YOUR Groq API key (included in subscription)
 - **Free users**: Still use the proxy (for usage tracking), but you might want them to bring their own API key in the future to reduce costs

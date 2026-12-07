@@ -2111,6 +2111,185 @@ private func testLaunchRecoveryForceResetsQuarantineAndKeepsHistory() async thro
     )
 }
 
+/// iOS can relocate the App Group container (app update, restore, device migration). Manifests
+/// and History rows persist absolute paths from the old container; the audio itself is untouched.
+/// Relocation must re-anchor manifests instead of quarantining (which force-resets the store and
+/// deletes every recording), and playback must resolve audio by recording ID.
+@MainActor
+private func testRelocatedContainerKeepsAudioAndResolvesPlayback() async throws {
+    let workspace = try makeRoot("relocated-container")
+    let oldContainer = workspace.appendingPathComponent("container-old", isDirectory: true)
+    let newContainer = workspace.appendingPathComponent("container-new", isDirectory: true)
+    let oldHistoryRoot = oldContainer.appendingPathComponent("WhisperMate", isDirectory: true)
+    let oldStoreRoot = oldHistoryRoot.appendingPathComponent("MobileAudioProcessing", isDirectory: true)
+    try FileManager.default.createDirectory(at: oldStoreRoot, withIntermediateDirectories: true)
+
+    let oldStore = MobileAudioProcessingStore(rootDirectory: oldStoreRoot)
+    let (lease, finalized) = try await makeFinalizedAttempt(store: oldStore)
+    _ = try await oldStore.beginRecognition(lease, deadlineAt: Date().addingTimeInterval(30))
+    _ = try await oldStore.checkpointFinalText("relocated text", lease: lease)
+    try await oldStore.markSucceeded(lease)
+
+    let interruptedLease = try await oldStore.beginNewAttempt(
+        recordingID: UUID(),
+        deadlineAt: Date().addingTimeInterval(30)
+    )
+    try await oldStore.captureBecameReady(interruptedLease, deadlineAt: Date().addingTimeInterval(30))
+    try Data("interrupted partial audio".utf8).write(to: interruptedLease.sourceURL, options: .atomic)
+    try await oldStore.markFailed(interruptedLease, message: "Interrupted.", integrity: .knownIncomplete)
+
+    let oldHistory = HistoryManager(rootDirectory: oldHistoryRoot)
+    try await oldHistory.reload()
+    try await oldHistory.upsertRecording(Recording(
+        id: lease.recordingID,
+        transcription: "relocated text",
+        duration: finalized.duration,
+        audioFileURL: finalized.url
+    ))
+    let legacyID = UUID()
+    let oldLegacyDirectory = oldHistoryRoot.appendingPathComponent("Recordings", isDirectory: true)
+    try FileManager.default.createDirectory(at: oldLegacyDirectory, withIntermediateDirectories: true)
+    let oldLegacyURL = oldLegacyDirectory.appendingPathComponent("\(legacyID.uuidString).m4a")
+    try Data("legacy audio".utf8).write(to: oldLegacyURL, options: .atomic)
+    try await oldHistory.upsertRecording(Recording(
+        id: legacyID,
+        transcription: "legacy text",
+        audioFileURL: oldLegacyURL
+    ))
+
+    // The system moves the container; every previously persisted absolute path is now stale.
+    try FileManager.default.moveItem(at: oldContainer, to: newContainer)
+    try require(
+        !FileManager.default.fileExists(atPath: finalized.url.path),
+        "Relocation fixture did not invalidate the old container path"
+    )
+    let newHistoryRoot = newContainer.appendingPathComponent("WhisperMate", isDirectory: true)
+    let newStoreRoot = newHistoryRoot.appendingPathComponent("MobileAudioProcessing", isDirectory: true)
+    let newLegacyDirectory = newHistoryRoot.appendingPathComponent("Recordings", isDirectory: true)
+    let expectedSource = newStoreRoot
+        .appendingPathComponent("Attempts", isDirectory: true)
+        .appendingPathComponent(lease.recordingID.uuidString, isDirectory: true)
+        .appendingPathComponent("source.m4a")
+    let expectedPartial = newStoreRoot
+        .appendingPathComponent("Attempts", isDirectory: true)
+        .appendingPathComponent(interruptedLease.recordingID.uuidString, isDirectory: true)
+        .appendingPathComponent("source.partial.m4a")
+
+    let relocatedStore = MobileAudioProcessingStore(rootDirectory: newStoreRoot)
+    _ = try await relocatedStore.normalizeInterruptedAttemptsRecoveringQuarantine()
+    try require(
+        !FileManager.default.fileExists(atPath: newStoreRoot.appendingPathComponent("QUARANTINED").path),
+        "A relocated container quarantined the store"
+    )
+    try require(
+        FileManager.default.fileExists(atPath: expectedSource.path)
+            && FileManager.default.fileExists(atPath: expectedPartial.path),
+        "Launch recovery after relocation deleted managed audio"
+    )
+
+    guard let relocatedSnapshot = try await relocatedStore.snapshot(recordingID: lease.recordingID) else {
+        throw ValidationFailure.failed("Relocated succeeded attempt disappeared")
+    }
+    try require(
+        relocatedSnapshot.stage == .succeeded
+            && relocatedSnapshot.sourceIntegrity == .complete
+            && relocatedSnapshot.sourcePath == expectedSource.path
+            && relocatedSnapshot.rawTranscriptPath?.hasPrefix(newStoreRoot.path) == true
+            && relocatedSnapshot.resultPath?.hasPrefix(newStoreRoot.path) == true,
+        "Relocated manifest paths were not re-anchored to the current container"
+    )
+    let relocatedText = try await relocatedStore.recognizedText(for: lease.recordingID)
+    try require(relocatedText == "relocated text", "Relocated result text is unreadable")
+    let manifestURL = expectedSource.deletingLastPathComponent().appendingPathComponent("attempt.json")
+    let persistedManifest = try requireDictionary(
+        try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL))
+    )
+    try require(
+        persistedManifest["sourcePath"] as? String == expectedSource.path,
+        "Launch recovery did not persist the re-anchored manifest"
+    )
+    guard let interruptedSnapshot = try await relocatedStore.snapshot(
+        recordingID: interruptedLease.recordingID
+    ) else { throw ValidationFailure.failed("Relocated interrupted attempt disappeared") }
+    try require(
+        interruptedSnapshot.stage == .failed
+            && interruptedSnapshot.sourceIntegrity == .knownIncomplete
+            && interruptedSnapshot.sourcePath == expectedPartial.path,
+        "Relocated interrupted manifest was not re-anchored"
+    )
+    try require(
+        relocatedStore.managedSourceURL(for: lease.recordingID) == expectedSource
+            && relocatedStore.managedSourceURL(for: interruptedLease.recordingID) == expectedPartial
+            && relocatedStore.managedSourceURL(for: UUID()) == nil,
+        "Managed source lookup by recording ID is wrong after relocation"
+    )
+
+    let retry = try await relocatedStore.beginRetry(
+        recordingID: lease.recordingID,
+        deadlineAt: Date().addingTimeInterval(30)
+    )
+    try require(retry.sourceURL == expectedSource, "Retry after relocation does not use the re-anchored source")
+
+    // History rows still carry the stale URL; the player must resolve by ID instead of trusting it.
+    let relocatedHistory = HistoryManager(rootDirectory: newHistoryRoot)
+    try await relocatedHistory.reload()
+    guard let staleRow = relocatedHistory.recordings.first(where: { $0.id == lease.recordingID }),
+          let staleLegacyRow = relocatedHistory.recordings.first(where: { $0.id == legacyID })
+    else { throw ValidationFailure.failed("Relocated History rows are missing") }
+    try require(
+        staleRow.audioFileURL == finalized.url && staleLegacyRow.audioFileURL == oldLegacyURL,
+        "History fixture did not retain the stale absolute URLs"
+    )
+    try require(
+        HistoryManager.resolveAudioFileURL(
+            recordedURL: staleRow.audioFileURL,
+            recordingID: staleRow.id,
+            managedSourceURL: relocatedStore.managedSourceURL(for: staleRow.id),
+            legacyAudioDirectory: newLegacyDirectory
+        ) == expectedSource,
+        "Playback did not resolve a relocated managed source by recording ID"
+    )
+    let newLegacyURL = newLegacyDirectory.appendingPathComponent("\(legacyID.uuidString).m4a")
+    try require(
+        HistoryManager.resolveAudioFileURL(
+            recordedURL: staleLegacyRow.audioFileURL,
+            recordingID: legacyID,
+            managedSourceURL: relocatedStore.managedSourceURL(for: legacyID),
+            legacyAudioDirectory: newLegacyDirectory
+        ) == newLegacyURL,
+        "Playback did not resolve a relocated legacy Recordings/<id>.m4a copy"
+    )
+    try require(
+        HistoryManager.resolveAudioFileURL(
+            recordedURL: expectedSource,
+            recordingID: lease.recordingID,
+            managedSourceURL: expectedPartial,
+            legacyAudioDirectory: newLegacyDirectory
+        ) == expectedSource,
+        "A still-valid recorded URL must win over fallback lookups"
+    )
+    try require(
+        HistoryManager.resolveAudioFileURL(
+            recordedURL: finalized.url,
+            recordingID: UUID(),
+            managedSourceURL: nil,
+            legacyAudioDirectory: newLegacyDirectory
+        ) == nil,
+        "Playback resolution invented a source for audio that is not on disk"
+    )
+
+    // Delete must still remove the relocated legacy copy that the stale row points at.
+    try HistoryManager.removeCanonicalAudioIfPresent(
+        recordingID: legacyID,
+        recordedAudioURL: staleLegacyRow.audioFileURL,
+        audioDirectory: newLegacyDirectory
+    )
+    try require(
+        !FileManager.default.fileExists(atPath: newLegacyURL.path),
+        "Delete orphaned a relocated legacy audio copy"
+    )
+}
+
 private func testCorruptionQuarantinesWithoutOverwrite() async throws {
     let root = try makeRoot("corrupt")
     let store = MobileAudioProcessingStore(rootDirectory: root)
@@ -2632,6 +2811,29 @@ private func testIOSCallerRecoveryContracts() throws {
             && storeSource.contains("sweepChunkWorkspacesLocked()"),
         "Attempt-owned derived audio lacks descriptor cleanup or launch sweep"
     )
+    guard let manifestLoad = sourceSection(
+        storeSource,
+        from: "private func loadSnapshotLocked(",
+        to: "private func rebasePersistedPathsToCurrentLayout("
+    ) else { throw ValidationFailure.failed("Manifest load path is missing") }
+    try require(
+        manifestLoad.contains("rebasePersistedPathsToCurrentLayout(&snapshot, recordingID: recordingID)")
+            && storeSource.contains("public nonisolated func managedSourceURL(for recordingID: UUID) -> URL?"),
+        "A relocated App Group container still quarantines manifests instead of re-anchoring them"
+    )
+
+    guard let playback = sourceSection(
+        sheet,
+        from: "private func togglePlayback()",
+        to: "private func formatDuration("
+    ) else { throw ValidationFailure.failed("Sheet playback path is missing") }
+    try require(
+        playback.contains("historyManager.resolvedAudioFileURL(for: recording)")
+            && playback.contains("DebugLog.error(\"Failed to play audio:")
+            && playback.contains("CrashReporter.captureException(error")
+            && !playback.contains("DebugLog.info(\"Failed to play audio"),
+        "Playback trusts the persisted absolute audio URL or hides the real playback error"
+    )
 
     try require(
         !historySource.contains("temporaryDirectory")
@@ -2739,6 +2941,8 @@ private struct IOSAudioRecoveryValidator {
             try await testDirectoryCreationSucceedsWhenParentFsyncFails()
             print("testLaunchRecoveryForceResetsQuarantineAndKeepsHistory")
             try await testLaunchRecoveryForceResetsQuarantineAndKeepsHistory()
+            print("testRelocatedContainerKeepsAudioAndResolvesPlayback")
+            try await testRelocatedContainerKeepsAudioAndResolvesPlayback()
             print("testCorruptionQuarantinesWithoutOverwrite")
             try await testCorruptionQuarantinesWithoutOverwrite()
             print("testHistoryDoesNotResurrectEvictedStoreAttempts")

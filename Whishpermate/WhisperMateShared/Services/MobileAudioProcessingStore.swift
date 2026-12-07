@@ -567,6 +567,9 @@ public actor MobileAudioProcessingStore {
     private let beforeTerminalCommit: @Sendable (Lease) throws -> Void
     private let afterHistoryDeletionIntentPersisted: @Sendable () throws -> Void
     private var initializationFailed = false
+    /// Manifests whose persisted absolute paths were re-anchored in memory to the current
+    /// container location and still need their on-disk copy rewritten by launch recovery.
+    private var relocatedManifestRecordingIDs = Set<UUID>()
 
     private static let schemaVersion = 4
     private static let finalizationStartGrace: TimeInterval = 5
@@ -1344,6 +1347,26 @@ public actor MobileAudioProcessingStore {
         }
     }
 
+    /// Locates a recording's managed audio by its stable ID under the store's current container
+    /// path. History rows persist the absolute URL that was current when they were written, so
+    /// playback must resolve by ID once the App Group container has moved. The finalized source
+    /// is preferred; a non-empty partial source is the only remaining copy of an interrupted
+    /// capture and is returned so the caller can still attempt playback.
+    public nonisolated func managedSourceURL(for recordingID: UUID) -> URL? {
+        let directory = attemptsDirectory.appendingPathComponent(
+            recordingID.uuidString,
+            isDirectory: true
+        )
+        for name in ["source.m4a", "source.partial.m4a"] {
+            let candidate = directory.appendingPathComponent(name, isDirectory: false)
+            guard let proof = try? Self.detachedRegularFileProof(candidate),
+                  proof.byteCount > 0
+            else { continue }
+            return candidate
+        }
+        return nil
+    }
+
     public func isActive(recordingID: UUID) throws -> Bool {
         try withExclusiveLock {
             let metadata = try requireReadableMetadataLocked()
@@ -1381,6 +1404,7 @@ public actor MobileAudioProcessingStore {
             try sweepChunkWorkspacesLocked()
             var normalized: [Snapshot] = []
             for var snapshot in try scanSnapshotsLocked() {
+                persistRelocatedManifestLocked(snapshot)
                 if snapshot.storeGeneration != metadata.generation {
                     snapshot.stage = .deleted
                     snapshot.deadlineAt = nil
@@ -2038,13 +2062,78 @@ public actor MobileAudioProcessingStore {
             _ = try validatedPayloadNamesLocked(recordingID: recordingID)
             _ = try regularFileProofLocked(manifestURL(recordingID: recordingID))
             let data = try Data(contentsOf: manifestURL(recordingID: recordingID))
-            let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+            var snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+            if rebasePersistedPathsToCurrentLayout(&snapshot, recordingID: recordingID) {
+                relocatedManifestRecordingIDs.insert(recordingID)
+            }
             try validateSnapshotLayoutLocked(snapshot, expectedRecordingID: recordingID)
             if validateReferencedPayloads { try self.validateReferencedPayloadsLocked(snapshot) }
             return snapshot
         } catch {
             try? quarantineLocked("Unreadable or unsafe manifest for \(recordingID)")
             throw StoreError.quarantined
+        }
+    }
+
+    /// Manifests persist absolute payload paths. iOS can relocate the App Group container (app
+    /// update, restore, device migration), after which every stored path still names the right
+    /// leaf but under a parent that no longer exists. Re-anchor such paths onto this store's
+    /// current attempt directory instead of treating the whole journal as corrupt; quarantine
+    /// would otherwise force-reset the store and delete the only copy of every recording.
+    ///
+    /// Only the exact `<recordingID>/<allowed payload name>` suffix is accepted, so a path that
+    /// points anywhere else is still rejected by the layout validation that follows.
+    private func rebasePersistedPathsToCurrentLayout(
+        _ snapshot: inout Snapshot,
+        recordingID: UUID
+    ) -> Bool {
+        var changed = false
+        func rebase(_ path: inout String) {
+            guard let rebased = rebasedPayloadPath(path, recordingID: recordingID) else { return }
+            path = rebased
+            changed = true
+        }
+        func rebase(_ path: inout String?) {
+            guard var present = path else { return }
+            rebase(&present)
+            path = present
+        }
+        rebase(&snapshot.sourcePath)
+        rebase(&snapshot.partialTranscriptPath)
+        rebase(&snapshot.rawTranscriptPath)
+        rebase(&snapshot.resultPath)
+        rebase(&snapshot.previousResultPath)
+        return changed
+    }
+
+    private func rebasedPayloadPath(_ path: String, recordingID: UUID) -> String? {
+        let url = URL(fileURLWithPath: path)
+        let name = url.lastPathComponent
+        guard Self.allowedPayloadNames.contains(name),
+              url.deletingLastPathComponent().lastPathComponent == recordingID.uuidString
+        else { return nil }
+        let current = attemptDirectory(recordingID: recordingID)
+            .appendingPathComponent(name)
+            .path
+        return current == path ? nil : current
+    }
+
+    /// Rewrites manifests that `loadSnapshotLocked` re-anchored so later launches read the
+    /// current paths directly. Runs only from launch recovery; a failure here must not block
+    /// recovery because the in-memory snapshot is already correct.
+    private func persistRelocatedManifestLocked(_ snapshot: Snapshot) {
+        guard relocatedManifestRecordingIDs.remove(snapshot.recordingID) != nil else { return }
+        do {
+            try saveLocked(snapshot, requireFutureActiveDeadline: false)
+            DebugLog.info(
+                "Re-anchored relocated manifest for \(snapshot.recordingID)",
+                context: "MobileAudioProcessingStore"
+            )
+        } catch {
+            DebugLog.warning(
+                "Could not persist re-anchored manifest for \(snapshot.recordingID): \(error)",
+                context: "MobileAudioProcessingStore"
+            )
         }
     }
 

@@ -131,6 +131,47 @@ public final class HistoryManager: ObservableObject {
         )
     }
 
+    /// Resolves the audio that should play for a recording.
+    ///
+    /// `Recording.audioFileURL` is an absolute URL captured when the row was written. iOS can
+    /// relocate the App Group container (app update, restore, device migration), after which
+    /// that URL names a path that no longer exists even though the audio is still on disk. Every
+    /// audio copy this app has ever written is addressable by recording ID, so fall back to the
+    /// managed source under the current container and then to the legacy `Recordings/<id>.m4a`.
+    public func resolvedAudioFileURL(for recording: Recording) -> URL? {
+        Self.resolveAudioFileURL(
+            recordedURL: recording.audioFileURL,
+            recordingID: recording.id,
+            managedSourceURL: MobileAudioProcessingStore.shared.managedSourceURL(for: recording.id),
+            legacyAudioDirectory: audioDirectory
+        )
+    }
+
+    nonisolated static func resolveAudioFileURL(
+        recordedURL: URL?,
+        recordingID: UUID,
+        managedSourceURL: URL?,
+        legacyAudioDirectory: URL?,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        if let recordedURL, recordedURL.isFileURL, fileManager.fileExists(atPath: recordedURL.path) {
+            return recordedURL
+        }
+        if let managedSourceURL {
+            return managedSourceURL
+        }
+        if let legacyAudioDirectory {
+            let legacyURL = legacyAudioDirectory.appendingPathComponent(
+                "\(recordingID.uuidString).m4a",
+                isDirectory: false
+            )
+            if fileManager.fileExists(atPath: legacyURL.path) {
+                return legacyURL
+            }
+        }
+        return nil
+    }
+
     public func removeAudioFileIfPresent(for recording: Recording) throws {
         guard let audioDirectory else { throw HistoryPersistenceError.unavailable }
         try Self.removeCanonicalAudioIfPresent(
@@ -142,19 +183,19 @@ public final class HistoryManager: ObservableObject {
 
     /// Removes only the canonical legacy audio owned by this History store. The parent directory
     /// and leaf are both opened without following symlinks; corrupt decoded URLs have no deletion
-    /// authority.
+    /// authority. The recorded URL is matched by its `<recordingID>.m4a` leaf rather than its
+    /// full absolute path so a legacy copy is still removed after the container was relocated;
+    /// the unlink itself only ever targets that leaf inside `audioDirectory`.
     nonisolated static func removeCanonicalAudioIfPresent(
         recordingID: UUID,
         recordedAudioURL: URL?,
         audioDirectory: URL,
         fileManager _: FileManager = .default
     ) throws {
-        guard let recordedAudioURL else { return }
+        guard let recordedAudioURL, recordedAudioURL.isFileURL else { return }
         let name = "\(recordingID.uuidString).m4a"
         let expectedURL = audioDirectory.appendingPathComponent(name, isDirectory: false)
-        guard recordedAudioURL.standardizedFileURL == expectedURL.standardizedFileURL else {
-            return
-        }
+        guard recordedAudioURL.lastPathComponent == name else { return }
 
         #if canImport(Darwin)
             let parent = audioDirectory.deletingLastPathComponent()

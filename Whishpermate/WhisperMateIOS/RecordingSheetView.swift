@@ -251,12 +251,10 @@ struct RecordingSheetView: View {
 
     private var viewingStateView: some View {
         VStack(spacing: 0) {
-            // Audio playback button (if audio file exists)
-            if let audioURL = currentRecording?.audioFileURL {
+            // Audio playback button (if the recording was saved with audio)
+            if currentRecording?.audioFileURL != nil {
                 HStack(spacing: 12) {
-                    Button(action: {
-                        togglePlayback(audioURL: audioURL)
-                    }) {
+                    Button(action: togglePlayback) {
                         Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
                             .font(.system(size: 40))
                             .foregroundColor(Color.dsPrimary)
@@ -1477,31 +1475,95 @@ struct RecordingSheetView: View {
         showShareSheet = true
     }
 
-    private func togglePlayback(audioURL: URL) {
+    private enum PlaybackFailure: Error {
+        case playerRefusedToStart
+    }
+
+    private func togglePlayback() {
         if isPlaying {
             audioPlayer?.pause()
             isPlaying = false
-        } else {
-            do {
-                // Configure audio session for playback
-                try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-                try AVAudioSession.sharedInstance().setActive(true)
+            return
+        }
+        guard let recording = currentRecording else { return }
 
-                // Create and play audio player
-                audioPlayer = try AVAudioPlayer(contentsOf: audioURL)
-                audioPlayer?.play()
-                isPlaying = true
+        // The History row stores the absolute URL that was current when the recording was
+        // saved. Resolve by recording ID so a relocated App Group container still plays.
+        guard let audioURL = historyManager.resolvedAudioFileURL(for: recording) else {
+            reportPlaybackFailure(
+                nil,
+                recording: recording,
+                audioURL: recording.audioFileURL,
+                stage: "resolve"
+            )
+            errorMessage = "The audio for this recording is no longer on this device."
+            return
+        }
 
-                // Monitor when playback finishes
-                DispatchQueue.main.asyncAfter(deadline: .now() + (audioPlayer?.duration ?? 0)) {
-                    if !(audioPlayer?.isPlaying ?? false) {
-                        isPlaying = false
-                    }
+        var stage = "session"
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+
+            stage = "open"
+            let player = try AVAudioPlayer(contentsOf: audioURL)
+            player.prepareToPlay()
+
+            stage = "play"
+            guard player.play() else { throw PlaybackFailure.playerRefusedToStart }
+            audioPlayer = player
+            isPlaying = true
+
+            // Monitor when playback finishes
+            DispatchQueue.main.asyncAfter(deadline: .now() + player.duration) {
+                if !(audioPlayer?.isPlaying ?? false) {
+                    isPlaying = false
                 }
-            } catch {
-                DebugLog.info("Failed to play audio: \(error)", context: "RecordingSheetView")
-                errorMessage = "Failed to play audio"
             }
+        } catch {
+            reportPlaybackFailure(error, recording: recording, audioURL: audioURL, stage: stage)
+            errorMessage = "Failed to play audio"
+        }
+    }
+
+    /// Records the real underlying failure. The user sees one generic message, so this is the
+    /// only place the actual error domain/code, the resolved path, and file/session state are kept.
+    private func reportPlaybackFailure(
+        _ error: Error?,
+        recording: Recording,
+        audioURL: URL?,
+        stage: String
+    ) {
+        let path = audioURL?.path
+        let attributes = path.flatMap { try? FileManager.default.attributesOfItem(atPath: $0) }
+        let byteCount = (attributes?[.size] as? NSNumber)?.int64Value
+        let session = AVAudioSession.sharedInstance()
+        let nsError = error.map { $0 as NSError }
+        let summary = [
+            "stage=\(stage)",
+            "recording=\(recording.id.uuidString)",
+            "error=\(nsError.map { "\($0.domain)#\($0.code)" } ?? "none")",
+            "description=\(error?.localizedDescription ?? "audio file could not be located")",
+            "recordedPath=\(recording.audioFileURL?.path ?? "nil")",
+            "resolvedPath=\(path ?? "nil")",
+            "resolvedFromRecordedPath=\(audioURL == recording.audioFileURL)",
+            "fileExists=\(path.map { FileManager.default.fileExists(atPath: $0) } ?? false)",
+            "fileBytes=\(byteCount.map { String($0) } ?? "nil")",
+            "sessionCategory=\(session.category.rawValue)",
+            "sessionMode=\(session.mode.rawValue)",
+            "otherAudioPlaying=\(session.isOtherAudioPlaying)",
+            "os=\(ProcessInfo.processInfo.operatingSystemVersionString)",
+        ].joined(separator: " ")
+        DebugLog.error("Failed to play audio: \(summary)", context: "RecordingSheetView")
+        if let error {
+            CrashReporter.captureException(error, context: "RecordingSheetView.playback", feature: "playback")
+        } else {
+            CrashReporter.captureError(
+                "Playback audio file could not be located for a saved recording",
+                context: "RecordingSheetView.playback",
+                feature: "playback"
+            )
         }
     }
 
